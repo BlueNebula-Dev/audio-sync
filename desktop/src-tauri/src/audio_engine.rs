@@ -149,6 +149,7 @@ pub struct AdaptiveJitterBuffer {
     target_depth: usize,
     max_capacity: usize,
     primed: bool,
+    last_progress_at: Option<std::time::Instant>,
 }
 
 /// Outcome when popping the next frame from `AdaptiveJitterBuffer`.
@@ -170,6 +171,7 @@ impl AdaptiveJitterBuffer {
             target_depth,
             max_capacity: target_depth * 6,
             primed: false,
+            last_progress_at: None,
         }
     }
 
@@ -215,6 +217,7 @@ impl AdaptiveJitterBuffer {
         self.packets.clear();
         self.next_expected_seq = None;
         self.primed = false;
+        self.last_progress_at = None;
     }
 
     pub fn pop_next(&mut self) -> JitterPopResult {
@@ -224,24 +227,35 @@ impl AdaptiveJitterBuffer {
 
         let Some(expected) = self.next_expected_seq else {
             self.primed = false;
+            self.last_progress_at = None;
             return JitterPopResult::NotReady;
         };
 
         if let Some(payload) = self.packets.remove(&expected) {
             self.next_expected_seq = Some(expected.wrapping_add(1));
-            // Note: Do NOT un-prime if queue is empty; transient empty queue during normal packet flow
-            // should not stall playback for an entire target_depth refill cycle!
+            self.last_progress_at = Some(std::time::Instant::now());
             return JitterPopResult::Frame(payload);
         }
 
-        // If the expected packet is missing, check if newer packets have already arrived.
+        // If the expected packet is missing, wait for reordering up to `target_depth` packets
+        // or a bounded timeout before declaring `LostPacket`.
         if !self.packets.is_empty() {
-            self.next_expected_seq = Some(expected.wrapping_add(1));
-            return JitterPopResult::LostPacket;
+            let max_wait = std::time::Duration::from_millis((self.target_depth as u64 * 10).clamp(20, 80));
+            let timed_out = self
+                .last_progress_at
+                .map(|t| t.elapsed() >= max_wait)
+                .unwrap_or(false);
+            if self.packets.len() >= self.target_depth || timed_out {
+                self.next_expected_seq = Some(expected.wrapping_add(1));
+                self.last_progress_at = Some(std::time::Instant::now());
+                return JitterPopResult::LostPacket;
+            }
+            return JitterPopResult::NotReady;
         }
 
         // Buffer is temporarily starved of future packets; un-prime so it buffers incoming bursts
         self.primed = false;
+        self.last_progress_at = None;
         JitterPopResult::NotReady
     }
 }
@@ -277,6 +291,8 @@ pub struct MicDspPipeline {
     rnnoise_input_fifo: VecDeque<f32>,
     render_staging_fifo: VecDeque<[f32; FRAME_SAMPLES_10MS]>,
     vad_envelope: f32,
+    last_good_frame: [f32; FRAME_SAMPLES_10MS],
+    consecutive_losses: u32,
 }
 
 impl MicDspPipeline {
@@ -302,6 +318,8 @@ impl MicDspPipeline {
             rnnoise_input_fifo: VecDeque::with_capacity(FRAME_SAMPLES_10MS * 4),
             render_staging_fifo: VecDeque::with_capacity(48),
             vad_envelope: 1.0,
+            last_good_frame: [0.0f32; FRAME_SAMPLES_10MS],
+            consecutive_losses: 0,
         })
     }
 
@@ -310,6 +328,8 @@ impl MicDspPipeline {
         self.rnnoise_input_fifo.clear();
         self.render_staging_fifo.clear();
         self.vad_envelope = 1.0;
+        self.last_good_frame.fill(0.0);
+        self.consecutive_losses = 0;
     }
 
     /// Pushes an incoming UDP `PhoneToPc` packet into the jitter buffer.
@@ -345,18 +365,44 @@ impl MicDspPipeline {
             match self.jitter.pop_next() {
                 JitterPopResult::NotReady => break,
                 JitterPopResult::Frame(pcm16_bytes) => {
-                    for chunk in pcm16_bytes.chunks_exact(2) {
+                    let was_recovering = self.consecutive_losses > 0;
+                    let prev_tail = self.last_good_frame[FRAME_SAMPLES_10MS - 1];
+                    self.consecutive_losses = 0;
+
+                    let mut decoded = Vec::with_capacity(pcm16_bytes.len() / 2);
+                    for (idx, chunk) in pcm16_bytes.chunks_exact(2).enumerate() {
                         let s16 = i16::from_le_bytes([chunk[0], chunk[1]]);
-                        self.rnnoise_input_fifo.push_back(s16 as f32 / 32768.0);
+                        let mut sample = s16 as f32 / 32768.0;
+                        // Smooth 0.5ms (24-sample) crossfade when recovering from PLC to eliminate boundary clicks
+                        if was_recovering && idx < 24 {
+                            let alpha = (idx + 1) as f32 / 24.0;
+                            sample = prev_tail * (1.0 - alpha) + sample * alpha;
+                        }
+                        decoded.push(sample);
+                        self.rnnoise_input_fifo.push_back(sample);
+                    }
+                    if decoded.len() >= FRAME_SAMPLES_10MS {
+                        let start = decoded.len() - FRAME_SAMPLES_10MS;
+                        self.last_good_frame.copy_from_slice(&decoded[start..]);
                     }
                 }
                 JitterPopResult::LostPacket => {
-                    // Smooth concealment: smoothly decay from the last valid sample rather than abrupt silence step
-                    let last_sample = self.rnnoise_input_fifo.back().copied().unwrap_or(0.0);
+                    self.consecutive_losses = self.consecutive_losses.saturating_add(1);
+                    let atten = 0.85_f32.powi(self.consecutive_losses.min(8) as i32);
+                    let period = estimate_pitch_period(&self.last_good_frame);
+                    let prev_tail = self.last_good_frame[FRAME_SAMPLES_10MS - 1];
+                    let mut concealed = [0.0f32; FRAME_SAMPLES_10MS];
                     for i in 0..FRAME_SAMPLES_10MS {
-                        let decay = 1.0 - (i as f32 / FRAME_SAMPLES_10MS as f32);
-                        self.rnnoise_input_fifo.push_back(last_sample * decay * 0.7);
+                        let src_idx = FRAME_SAMPLES_10MS - period + (i % period);
+                        let mut sample = self.last_good_frame[src_idx] * atten;
+                        if i < 16 {
+                            let alpha = (i + 1) as f32 / 16.0;
+                            sample = prev_tail * (1.0 - alpha) + sample * alpha;
+                        }
+                        concealed[i] = sample;
+                        self.rnnoise_input_fifo.push_back(sample);
                     }
+                    self.last_good_frame = concealed;
                 }
             }
         }
@@ -481,6 +527,32 @@ impl MicDspPipeline {
             guard.ring.extend(processed_frame);
         }
     }
+}
+
+/// Estimates the dominant pitch period (in samples, 120..400 at 48kHz) from a 10ms frame
+/// using a fast stride-2 normalized autocorrelation for waveform-continuous PLC.
+fn estimate_pitch_period(frame: &[f32; FRAME_SAMPLES_10MS]) -> usize {
+    let mut best_lag = 240usize;
+    let mut best_score = f32::NEG_INFINITY;
+    for lag in (120..=360).step_by(4) {
+        let len = FRAME_SAMPLES_10MS - lag;
+        let mut num = 0.0f32;
+        let mut den_a = 1e-9f32;
+        let mut den_b = 1e-9f32;
+        for i in (0..len).step_by(2) {
+            let a = frame[i];
+            let b = frame[i + lag];
+            num += a * b;
+            den_a += a * a;
+            den_b += b * b;
+        }
+        let score = num / (den_a * den_b).sqrt();
+        if score > best_score {
+            best_score = score;
+            best_lag = lag;
+        }
+    }
+    best_lag
 }
 
 /// Calculates Peak and RMS values for an interleaved stereo or mono slice.
@@ -1281,5 +1353,31 @@ mod tests {
 
         apm.process_render_f32(&[&render_frame], &mut [&mut render_out]).expect("process render");
         apm.process_capture_f32(&[&capture_frame], &mut [&mut out_frame]).expect("process capture");
+    }
+
+    #[test]
+    fn test_jitter_buffer_reordering_tolerance_and_plc() {
+        let mut jb = AdaptiveJitterBuffer::new(4);
+        // Push out-of-order: 0, 1, 3, 4 (2 is delayed)
+        for &seq in &[0u16, 1, 3, 4] {
+            jb.push(seq, vec![seq as u8]);
+        }
+        assert!(matches!(jb.pop_next(), JitterPopResult::Frame(p) if p == [0]));
+        assert!(matches!(jb.pop_next(), JitterPopResult::Frame(p) if p == [1]));
+        // 2 is missing, but only 2 newer packets (3, 4) are buffered (< target_depth 4): must wait!
+        assert!(matches!(jb.pop_next(), JitterPopResult::NotReady));
+
+        // Delayed packet 2 arrives -> recovered with zero loss!
+        jb.push(2, vec![2]);
+        assert!(matches!(jb.pop_next(), JitterPopResult::Frame(p) if p == [2]));
+        assert!(matches!(jb.pop_next(), JitterPopResult::Frame(p) if p == [3]));
+        assert!(matches!(jb.pop_next(), JitterPopResult::Frame(p) if p == [4]));
+
+        // Now genuinely lose packet 5 by pushing 6, 7, 8, 9 (4 >= target_depth)
+        for seq in 6..=9u16 {
+            jb.push(seq, vec![seq as u8]);
+        }
+        assert!(matches!(jb.pop_next(), JitterPopResult::LostPacket));
+        assert!(matches!(jb.pop_next(), JitterPopResult::Frame(p) if p == [6]));
     }
 }

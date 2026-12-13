@@ -1156,24 +1156,60 @@ public final class NetworkClient: ObservableObject {
 
     // MARK: - Outbound Audio & Control Transmission
 
-    /// Immediately transmits an encoded 48kHz mono Opus microphone frame.
-    /// Direct transmission aligns frame release 1:1 with hardware capture and avoids software timer pacing drift.
+    /// Queues an encoded 48kHz mono microphone frame and spreads 100ms capture bursts
+    /// across ~8ms intervals to prevent Wi-Fi UDP micro-burst drops and reordering.
     public func sendMicrophoneOpusFrame(_ opusData: Data) {
         netQueue.async { [weak self] in
             guard let self = self else { return }
-            let seq = self.outboundMicSeq
-            self.outboundMicSeq &+= 1
-            let ts = self.currentTimestampMicros()
-
-            let pkt = FramedPacket(
-                packetType: .audioOpus,
-                streamId: .phoneToPc,
-                sequenceNum: seq,
-                timestamp: ts,
-                payload: opusData
-            )
-            self.sendRawFramedPacketOnQueue(pkt)
+            self.outboundMicQueue.append(opusData)
+            if self.outboundMicQueue.count > 20 {
+                self.outboundMicQueue.removeFirst(self.outboundMicQueue.count - 20)
+            }
+            if self.micPacingTimer == nil {
+                self.transmitNextMicFrameOnQueue()
+                if !self.outboundMicQueue.isEmpty {
+                    self.startMicBurstPacingOnQueue()
+                }
+            }
         }
+    }
+
+    private func transmitNextMicFrameOnQueue() {
+        guard !outboundMicQueue.isEmpty else { return }
+        let opusData = outboundMicQueue.removeFirst()
+        let seq = outboundMicSeq
+        outboundMicSeq &+= 1
+        let ts = currentTimestampMicros()
+
+        let pkt = FramedPacket(
+            packetType: .audioOpus,
+            streamId: .phoneToPc,
+            sequenceNum: seq,
+            timestamp: ts,
+            payload: opusData
+        )
+        sendRawFramedPacketOnQueue(pkt)
+    }
+
+    private func startMicBurstPacingOnQueue() {
+        guard micPacingTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: netQueue)
+        timer.schedule(deadline: .now() + .milliseconds(8), repeating: .milliseconds(8), leeway: .milliseconds(1))
+        timer.setEventHandler { [weak self] in
+            guard let self = self else { return }
+            guard !self.outboundMicQueue.isEmpty else {
+                self.micPacingTimer?.cancel()
+                self.micPacingTimer = nil
+                return
+            }
+            self.transmitNextMicFrameOnQueue()
+            if self.outboundMicQueue.isEmpty {
+                self.micPacingTimer?.cancel()
+                self.micPacingTimer = nil
+            }
+        }
+        timer.resume()
+        micPacingTimer = timer
     }
 
     /// Clears any queued state (retained for protocol/lifecycle parity).

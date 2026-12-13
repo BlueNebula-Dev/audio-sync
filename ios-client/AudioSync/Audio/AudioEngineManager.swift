@@ -278,6 +278,7 @@ public final class IosAdaptiveJitterBuffer {
     }
     private var maxCapacity: Int
     private var primed: Bool = false
+    private var lastProgressNanoseconds: UInt64?
 
     public init(targetDepth: Int = 2) {
         let clamped = min(max(targetDepth, 1), 16)
@@ -320,23 +321,35 @@ public final class IosAdaptiveJitterBuffer {
     public func popNext() -> IosJitterPopResult {
         guard primed, let expected = nextExpectedSeq else {
             primed = false
+            lastProgressNanoseconds = nil
             return .notReady
         }
 
+        let nowNs = DispatchTime.now().uptimeNanoseconds
         if let payload = packets.removeValue(forKey: expected) {
             nextExpectedSeq = expected &+ 1
-            if packets.isEmpty {
-                primed = false
-            }
+            lastProgressNanoseconds = nowNs
             return .frame(payload)
         }
 
         if !packets.isEmpty {
-            nextExpectedSeq = expected &+ 1
-            return .lostPacket
+            let maxWaitNs = UInt64(min(80, max(20, targetDepth * 10))) * 1_000_000
+            let timedOut: Bool
+            if let lastNs = lastProgressNanoseconds {
+                timedOut = (nowNs &- lastNs) >= maxWaitNs
+            } else {
+                timedOut = false
+            }
+            if packets.count >= targetDepth || timedOut {
+                nextExpectedSeq = expected &+ 1
+                lastProgressNanoseconds = nowNs
+                return .lostPacket
+            }
+            return .notReady
         }
 
         primed = false
+        lastProgressNanoseconds = nil
         return .notReady
     }
 
@@ -344,6 +357,7 @@ public final class IosAdaptiveJitterBuffer {
         packets.removeAll(keepingCapacity: true)
         nextExpectedSeq = nil
         primed = false
+        lastProgressNanoseconds = nil
     }
 }
 
@@ -528,6 +542,7 @@ public final class AudioEngineManager: ObservableObject {
     private var micEncoder: SwiftOpusEncoder?
     private var pcDecoder: SwiftOpusDecoder?
     private let pcJitterBuffer = IosAdaptiveJitterBuffer(targetDepth: 8)
+    private var lastPcPcmFrame: Data?
 
     private var micSampleFifo: [Float] = []
     private var micFifoHead: Int = 0
@@ -1051,9 +1066,25 @@ public final class AudioEngineManager: ObservableObject {
             case .notReady:
                 return
             case .frame(let pcm16Data):
+                lastPcPcmFrame = pcm16Data
                 scheduleStereoPcm16OnPlayerNode(pcm16Data)
             case .lostPacket:
-                break
+                if let prev = lastPcPcmFrame, !prev.isEmpty {
+                    var concealed = Data(count: prev.count)
+                    prev.withUnsafeBytes { srcRaw in
+                        concealed.withUnsafeMutableBytes { dstRaw in
+                            guard let src = srcRaw.bindMemory(to: Int16.self).baseAddress,
+                                  let dst = dstRaw.bindMemory(to: Int16.self).baseAddress else { return }
+                            let count = prev.count / 2
+                            for i in 0..<count {
+                                let s = Float(Int16(littleEndian: src[i])) * 0.75
+                                dst[i] = Int16(min(max(s, -32768.0), 32767.0)).littleEndian
+                            }
+                        }
+                    }
+                    lastPcPcmFrame = concealed
+                    scheduleStereoPcm16OnPlayerNode(concealed)
+                }
             }
         }
     }
